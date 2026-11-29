@@ -1,0 +1,390 @@
+"""Stand-alone PDU / host simulator service.
+
+This is the "配电端 + 主机" side of the drill.  It runs as its own HTTP service
+(separate container under docker compose) and knows nothing about the drill
+controller's plan.  Its only jobs:
+
+* keep the authoritative breaker state and enforce the rack power cap -- a
+  close that would exceed the cap is refused with HTTP 409;
+* answer liveness probes (探活), but a host only reports alive once its startup
+  window has actually elapsed at the caller-reported drill second;
+* keep counting a switched-on, not-yet-settled host at its startup wattage
+  (探活通过前仍按启动瓦数计);
+* accept real HTTP test requests only from probe-passed hosts;
+* report its own observed power timeline / peak, independent of the controller.
+
+The service takes the drill second ``t`` as an explicit parameter, because the
+drill clock is advanced by the operator, not by wall time.  Passing ``t`` also
+lets the breaker do a forward projection: it refuses a close whose whole
+startup interval would later push the rack over the cap, not just one whose
+instantaneous load does.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from flask import Flask, jsonify, request
+
+app = Flask(__name__)
+LOCK = threading.RLock()
+
+
+@dataclass
+class Host:
+    name: str
+    start_w: float
+    start_s: int
+    steady_w: float
+    on: bool = False
+    on_at: Optional[int] = None
+    settled: bool = False          # probe passed -> steady draw
+    probe_ok: bool = False
+    serving: bool = False
+    accepted: int = 0
+    note: str = ""
+
+    def draw(self, t: float) -> float:
+        if not self.on:
+            return 0.0
+        if not self.settled:
+            # No probe yet: still counted at startup wattage, indefinitely.
+            return self.start_w
+        if self.on_at is not None and t < self.on_at + self.start_s:
+            return self.start_w
+        return self.steady_w
+
+    def to_dict(self, t: float) -> dict:
+        return {
+            "name": self.name,
+            "start_w": self.start_w,
+            "start_s": self.start_s,
+            "steady_w": self.steady_w,
+            "on": self.on,
+            "on_at": self.on_at,
+            "settled": self.settled,
+            "probe_ok": self.probe_ok,
+            "serving": self.serving,
+            "accepted": self.accepted,
+            "draw_w": self.draw(t),
+            "note": self.note,
+        }
+
+
+@dataclass
+class State:
+    cap_w: Optional[float] = None
+    hosts: Dict[str, Host] = field(default_factory=dict)
+    now: int = 0
+    samples: List[dict] = field(default_factory=list)
+    log: List[dict] = field(default_factory=list)
+    refused: int = 0
+
+    def log_event(self, kind: str, text: str) -> None:
+        self.log.append({"t": self.now, "kind": kind, "text": text})
+        del self.log[:-500]
+
+
+STATE = State()
+
+
+def _load_at(st: State, t: float) -> float:
+    return sum(h.draw(t) for h in st.hosts.values())
+
+
+def _peak(st: State, upto: int) -> tuple:
+    """Exact peak of the simulator's own load timeline in [0, upto]."""
+    points = {0, upto}
+    for h in st.hosts.values():
+        if h.on and h.on_at is not None:
+            points.add(h.on_at)
+            points.add(h.on_at + h.start_s)
+    peak, at = 0.0, 0
+    for p in sorted(x for x in points if 0 <= x <= upto):
+        v = _load_at(st, p)
+        if v > peak:
+            peak, at = v, p
+    return peak, at
+
+
+def _sample(st: State) -> None:
+    st.samples.append({"t": st.now, "w": round(_load_at(st, st.now), 1)})
+    del st.samples[:-2000]
+
+
+def _touch(st: State, t: int) -> None:
+    st.now = max(st.now, int(t))
+    _sample(st)
+
+
+def _candidate_draw(candidate: Host, t: int, p: int) -> float:
+    """Draw of the candidate if it were closed at t."""
+    if p < t:
+        return 0.0
+    if p < t + candidate.start_s:
+        return candidate.start_w
+    return candidate.steady_w
+
+
+def _proj_draw(h: Host, p: int) -> float:
+    """Forecast draw for an already-on host.
+
+    For the past and present we use the real draw (an unsettled host keeps
+    charging its startup wattage).  For the future we assume the host will
+    pass its probe once its startup window ends, so it drops to steady.
+    """
+    if not h.on:
+        return 0.0
+    if p <= STATE.now:
+        return h.draw(p)
+    if not h.settled and h.on_at is not None and p < h.on_at + h.start_s:
+        return h.start_w
+    return h.steady_w
+
+
+def _projected_peak(st: State, candidate: Host, t: int) -> tuple:
+    """Peak from t forward if the candidate were closed at t.
+
+    Used as a pre-flight check so the PDU refuses a close that is safe this
+    instant but would break the cap a second later while the candidate surges.
+    """
+    horizon = t + max([h.start_s for h in st.hosts.values()] + [candidate.start_s]) + 1
+    points = {t, horizon, t + candidate.start_s}
+    for h in st.hosts.values():
+        if h.on and h.on_at is not None:
+            points.add(h.on_at)
+            points.add(h.on_at + h.start_s)
+    best, at = 0.0, t
+    for p in sorted(x for x in points if t <= x <= horizon):
+        v = sum(_proj_draw(h, p) for h in st.hosts.values()) + _candidate_draw(candidate, t, p)
+        if v > best:
+            best, at = v, p
+    return best, at
+
+
+def _err(status: int, reason: str, **extra):
+    return jsonify({"ok": False, "reason": reason, **extra}), status
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify({"ok": True, "role": "pdu-simulator"})
+
+
+@app.post("/api/reset")
+def reset():
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        STATE.cap_w = body.get("cap_w")
+        STATE.hosts = {}
+        for spec in body.get("hosts") or []:
+            try:
+                h = Host(
+                    name=str(spec["name"]),
+                    start_w=float(spec["start_w"]),
+                    start_s=int(spec["start_s"]),
+                    steady_w=float(spec["steady_w"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                return _err(400, "hosts 配置不合法")
+            STATE.hosts[h.name] = h
+        STATE.now = 0
+        STATE.samples = [{"t": 0, "w": 0.0}]
+        STATE.log = []
+        STATE.refused = 0
+        STATE.log_event("复位", f"上限 {STATE.cap_w}，主机 {len(STATE.hosts)} 台")
+        return jsonify({"ok": True, "state": _state()})
+
+
+@app.post("/api/breaker/close")
+def close_breaker():
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        name = body.get("host")
+        t = int(body.get("t", STATE.now))
+        st = STATE
+        if STATE.cap_w is None:
+            return _err(409, "配电端尚未设置功率上限，拒绝合闸")
+        h = STATE.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        if h.on:
+            return _err(409, f"主机 {name} 已合闸")
+        # Allow the caller to override the watts it will actually apply; the
+        # PDU uses the values the request declares, not a cached plan.
+        try:
+            h.start_w = float(body.get("start_w", h.start_w))
+            h.steady_w = float(body.get("steady_w", h.steady_w))
+            if body.get("start_s") is not None:
+                h.start_s = int(body["start_s"])
+        except (TypeError, ValueError):
+            return _err(400, "瓦数/启动秒数不合法")
+        if h.start_s <= 0:
+            return _err(400, "启动秒数必须为正整数")
+
+        _touch(st, t)
+        instant = _load_at(st, t) + h.start_w
+        projected, at = _projected_peak(st, h, t)
+        if instant > STATE.cap_w + 1e-9:
+            STATE.refused += 1
+            h.note = f"合闸被拒：瞬时 {instant:.0f}W > 上限 {STATE.cap_w:.0f}W"
+            STATE.log_event("拒绝", f"{name} 合闸被拒：瞬时 {instant:.0f}W 超过上限")
+            return _err(
+                409,
+                f"瞬时负载 {instant:.0f}W 超过机柜上限 {STATE.cap_w:.0f}W",
+                instantaneous_w=instant, projected_w=projected, cap_w=STATE.cap_w,
+            )
+        if projected > STATE.cap_w + 1e-9:
+            STATE.refused += 1
+            later_peak, later_at = projected, at
+            h.note = f"合闸被拒：后续投影峰值 {later_peak:.0f}W@{later_at}s > 上限"
+            STATE.log_event("拒绝", f"{name} 合闸被拒：该时刻合闸会在 {later_at}s 触及 {later_peak:.0f}W")
+            return _err(
+                409,
+                f"此刻合闸会使 {later_at}s 的负载达到 {later_peak:.0f}W，超过机柜上限 {STATE.cap_w:.0f}W",
+                instantaneous_w=instant, projected_w=later_peak, cap_w=STATE.cap_w,
+            )
+        h.on = True
+        h.on_at = t
+        h.settled = False
+        h.probe_ok = False
+        h.serving = False
+        h.note = "已合闸，启动中"
+        STATE.log_event("合闸", f"{name} 合闸，启动 {h.start_w:.0f}W × {h.start_s}s")
+        _sample(st)
+        return jsonify({
+            "ok": True, "host": name, "on_at": t,
+            "instantaneous_w": instant,
+            "projected_w": projected,
+            "projected_at": at,
+            "cap_w": STATE.cap_w,
+        })
+
+
+@app.get("/api/hosts/<name>/probe")
+def probe(name):
+    with LOCK:
+        t = int(request.args.get("t", STATE.now))
+        h = STATE.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        _touch(STATE, t)
+        if not h.on:
+            return jsonify({"alive": False, "host": name, "reason": "未合闸"})
+        if h.on_at is not None and t < h.on_at + h.start_s:
+            return jsonify({
+                "alive": False, "host": name,
+                "reason": f"启动窗口未结束（{t} < {h.on_at + h.start_s}）",
+            })
+        if not h.probe_ok:
+            h.probe_ok = True
+            STATE.log_event("探活", f"{name} 探活通过（t={t}）")
+        return jsonify({"alive": True, "host": name, "at": t})
+
+
+@app.post("/api/hosts/<name>/delay")
+def delay(name):
+    """A host needs a few more seconds before it can serve traffic.
+
+    The PDU extends the host's startup window.  A host that has not settled
+    yet keeps being charged at its startup wattage for the longer window -- the
+    rule "未通过探活仍按启动瓦数计" applies to the delay as well.
+    """
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        t = int(body.get("t", STATE.now))
+        h = STATE.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        try:
+            extra = int(body.get("extra_s"))
+        except (TypeError, ValueError):
+            return _err(400, "extra_s 必须为正整数")
+        if extra < 1:
+            return _err(400, "extra_s 必须为正整数")
+        if h.settled:
+            return _err(409, f"{name} 已就绪，不能延长启动窗口")
+        _touch(STATE, t)
+        h.start_s += extra
+        h.note = f"启动窗口延长 {extra}s，现为 {h.start_s}s（仍按启动瓦数计）"
+        STATE.log_event("延迟", f"{name} 启动窗口 +{extra}s -> {h.start_s}s（t={t}）")
+        _sample(STATE)
+        return jsonify({
+            "ok": True, "host": name, "start_s": h.start_s,
+            "ready_earliest": (h.on_at + h.start_s) if h.on_at is not None else None,
+            "draw_w": h.draw(t),
+        })
+
+
+@app.post("/api/hosts/<name>/settle")
+def settle(name):
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        t = int(body.get("t", STATE.now))
+        h = STATE.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        _touch(STATE, t)
+        if not h.on or h.on_at is None or t < h.on_at + h.start_s:
+            return _err(409, f"{name} 启动窗口未结束，不能转入稳态")
+        h.settled = True
+        h.note = f"已转入稳态 {h.steady_w:.0f}W"
+        STATE.log_event("稳态", f"{name} 转入稳态 {h.steady_w:.0f}W（t={t}）")
+        _sample(STATE)
+        return jsonify({"ok": True, "host": name, "draw_w": h.draw(t)})
+
+
+@app.post("/api/hosts/<name>/request")
+def test_request(name):
+    """Real HTTP test request target.  Only probe-passed hosts answer."""
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        t = int(body.get("t", STATE.now))
+        op = str(body.get("op", "health"))
+        h = STATE.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        _touch(STATE, t)
+        if not h.on:
+            return _err(409, f"{name} 未合闸，拒绝请求")
+        if not h.probe_ok or not h.settled:
+            return _err(409, f"{name} 未通过探活/未转稳态，拒绝请求")
+        h.serving = True
+        h.accepted += 1
+        h.note = f"已接单 {h.accepted} 次"
+        STATE.log_event("接单", f"{name} 处理 {op}，第 {h.accepted} 单，负载 {h.draw(t):.0f}W")
+        return jsonify({
+            "ok": True, "host": name, "op": op, "at": t,
+            "draw_w": h.draw(t), "accepted": h.accepted,
+            "detail": f"200 OK · op={op} · host={name} · draw={h.draw(t):.0f}W",
+        })
+
+
+@app.get("/api/state")
+def api_state():
+    with LOCK:
+        return jsonify(_state())
+
+
+def _state() -> dict:
+    st = STATE
+    peak, at = _peak(st, st.now)
+    return {
+        "cap_w": st.cap_w,
+        "now": st.now,
+        "load_w": round(_load_at(st, st.now), 1),
+        "peak_w": peak,
+        "peak_at": at,
+        "refused": st.refused,
+        "hosts": [h.to_dict(st.now) for h in st.hosts.values()],
+        "samples": st.samples[-200:],
+        "log": st.log[-60:],
+    }
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8001"))
+    app.run(host="0.0.0.0", port=port, threaded=True)

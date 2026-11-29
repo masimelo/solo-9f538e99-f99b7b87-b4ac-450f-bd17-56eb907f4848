@@ -1,0 +1,698 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>机柜复电值班演练</title>
+<style>
+  :root {
+    --bg: #0d1218; --panel: #151c24; --panel2: #1b242e; --line: #2a3744;
+    --text: #dbe6f0; --dim: #8899a8; --ok: #43d17d; --warn: #f2b134;
+    --bad: #f05a5a; --accent: #4aa8ff; --start: #f2b134; --idle: #5c6b7a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; letter-spacing: .5px; }
+  .pill {
+    font-size: 12px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--dim);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(67,209,125,.4); }
+  .pill.bad { color: var(--bad); border-color: rgba(240,90,90,.4); }
+  .pill.warn { color: var(--warn); border-color: rgba(242,177,52,.4); }
+  main { padding: 16px 20px 40px; display: grid; gap: 16px; max-width: 1400px; }
+  .row { display: grid; gap: 16px; }
+  .cols-2 { grid-template-columns: minmax(320px, 1fr) minmax(380px, 1.3fr); }
+  .cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 980px) { .cols-2, .cols-3 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card h2 {
+    font-size: 13px; margin: 0 0 10px; color: var(--dim);
+    text-transform: uppercase; letter-spacing: 1px; font-weight: 600;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  input[type=text], input[type=number] {
+    width: 100%; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;
+    font: inherit; font-variant-numeric: tabular-nums;
+  }
+  input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  input[type=number] { text-align: right; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 7px; padding: 7px 13px; font: inherit; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: #1d4d7a; border-color: #2b6da8; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  .btnrow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .stat { display: flex; flex-direction: column; gap: 2px; }
+  .stat .k { font-size: 11px; color: var(--dim); letter-spacing: .5px; }
+  .stat .v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .v.small { font-size: 17px; font-weight: 500; }
+  .gauge { height: 10px; border-radius: 6px; background: #0a0f14; border: 1px solid var(--line); overflow: hidden; }
+  .gauge > i { display: block; height: 100%; width: 0; background: var(--ok); transition: width .2s; }
+  .gauge.over > i { background: var(--bad); }
+  .phase {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line);
+    color: var(--dim); white-space: nowrap;
+  }
+  .phase.starting { color: var(--start); border-color: rgba(242,177,52,.45); }
+  .phase.ready, .phase.serving { color: var(--ok); border-color: rgba(67,209,125,.45); }
+  .phase.probing { color: var(--accent); border-color: rgba(74,168,255,.45); }
+  .phase.failed { color: var(--bad); }
+  .timeline { position: relative; height: 22px; background: #0a0f14; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+  .timeline .seg { position: absolute; top: 0; bottom: 0; opacity: .85; }
+  .timeline .cursor { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #fff; }
+  .legend { display: flex; gap: 14px; font-size: 11px; color: var(--dim); margin-top: 6px; flex-wrap: wrap; }
+  .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .log { max-height: 260px; overflow: auto; font-size: 12px; }
+  .log div { padding: 3px 0; border-bottom: 1px dashed rgba(42,55,68,.6); display: flex; gap: 8px; }
+  .log .t { color: var(--dim); min-width: 44px; font-variant-numeric: tabular-nums; }
+  .log .k { color: var(--accent); min-width: 52px; }
+  .log .k.bad { color: var(--bad); }
+  .log .k.ok { color: var(--ok); }
+  .muted { color: var(--dim); }
+  .banner { padding: 9px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; }
+  .banner.bad { background: rgba(240,90,90,.12); border: 1px solid rgba(240,90,90,.4); color: #ffb3b3; }
+  .banner.ok { background: rgba(67,209,125,.10); border: 1px solid rgba(67,209,125,.35); color: #b7f7cd; }
+  .banner.warn { background: rgba(242,177,52,.10); border: 1px solid rgba(242,177,52,.35); color: #ffe0a0; }
+  .split { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  code { font-size: 12px; color: var(--dim); }
+  .reqok { color: var(--ok); } .reqbad { color: var(--bad); }
+  .hostname { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>机柜复电值班演练</h1>
+  <span class="pill" id="statusPill">未配置</span>
+  <span class="pill" id="clockPill">t = 0s</span>
+  <span class="muted" style="margin-left:auto;font-size:12px">配电模拟服务 <code id="simUrl"></code></span>
+</header>
+
+<main>
+  <div id="banner" class="banner warn" style="display:none"></div>
+
+  <section class="row cols-2">
+    <!-- configuration -->
+    <div class="card">
+      <h2>1. 演练参数</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>主机</th>
+            <th class="num">启动瓦数</th>
+            <th class="num">启动秒数</th>
+            <th class="num">稳态瓦数</th>
+          </tr>
+        </thead>
+        <tbody id="hostRows"></tbody>
+      </table>
+      <div class="btnrow">
+        <button id="addHost">＋ 增加主机</button>
+        <span class="muted" id="hostCount">2 台</span>
+      </div>
+      <table style="margin-top:12px">
+        <tbody>
+          <tr>
+            <th style="width:45%">机柜功率上限 (W)</th>
+            <td><input id="capW" type="number" min="1" step="50" value="3000"></td>
+          </tr>
+          <tr>
+            <th>复电时限 (s)</th>
+            <td><input id="deadline" type="number" min="1" step="1" value="60"></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="btnrow">
+        <button class="primary" id="configureBtn">应用配置</button>
+        <button id="resetBtn" class="danger">重置演练</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin-bottom:0">
+        合闸前会先排程：只有全部主机都能在时限内就绪才合闸；无解不合闸。
+      </p>
+    </div>
+
+    <!-- status -->
+    <div class="card">
+      <h2>2. 演练状态</h2>
+      <div class="row cols-3" style="gap:12px">
+        <div class="stat"><span class="k">当前负载 / 上限</span><span class="v small" id="loadTxt">—</span></div>
+        <div class="stat"><span class="k">实际峰值</span><span class="v small" id="peakTxt">—</span></div>
+        <div class="stat"><span class="k">剩余时限</span><span class="v small" id="remainTxt">—</span></div>
+      </div>
+      <div class="gauge" id="gauge" style="margin:10px 0 4px"><i></i></div>
+      <div class="split muted" style="font-size:11px"><span id="loadHint">等待配置</span><span id="peakHint"></span></div>
+
+      <div class="btnrow" style="margin-top:14px">
+        <button class="primary" id="startBtn" disabled>合闸并执行排程</button>
+        <button id="stepBtn" disabled>前进 1 秒</button>
+        <button id="step5Btn" disabled>前进 5 秒</button>
+        <button id="runBtn" disabled>自动播放</button>
+      </div>
+
+      <div style="margin-top:14px">
+        <div class="split"><span class="k muted" style="font-size:11px">主机负载时间线</span><span class="muted" style="font-size:11px" id="tlHint"></span></div>
+        <div class="timeline" id="timeline"><div class="cursor" style="left:0"></div></div>
+        <div class="legend">
+          <span><i class="swatch" style="background:var(--start)"></i>启动瓦数</span>
+          <span><i class="swatch" style="background:var(--ok)"></i>稳态瓦数</span>
+          <span><i class="swatch" style="background:var(--idle)"></i>待上电</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="row cols-2">
+    <!-- hosts -->
+    <div class="card">
+      <h2>3. 主机与排程</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>主机</th>
+            <th>状态</th>
+            <th class="num">实际启动</th>
+            <th class="num">合闸</th>
+            <th class="num">就绪</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="hostState"></tbody>
+      </table>
+      <p class="muted" style="font-size:12px;margin-bottom:0" id="planHint">尚未生成排程。</p>
+    </div>
+
+    <!-- HTTP test -->
+    <div class="card">
+      <h2>4. HTTP 试请求与接单</h2>
+      <p class="muted" style="font-size:12px;margin-top:0">
+        请求由本页实际发出，只转发给已探活通过的主机；其余主机在控制器侧直接拒绝，不会触达配电端。
+      </p>
+      <div class="btnrow" style="margin-top:0">
+        <button class="primary" id="reqAllBtn" disabled>向全部就绪主机发请求</button>
+      </div>
+      <table style="margin-top:10px">
+        <thead>
+          <tr><th>t</th><th>主机</th><th>转发</th><th>结果</th></tr>
+        </thead>
+        <tbody id="reqLog"><tr><td colspan="4" class="muted">暂无请求</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="row cols-2">
+    <div class="card">
+      <h2>5. 控制器事件</h2>
+      <div class="log" id="events"></div>
+    </div>
+    <div class="card">
+      <h2>6. 配电端（独立服务）</h2>
+      <div class="row cols-3" style="gap:10px">
+        <div class="stat"><span class="k">配电实测峰值</span><span class="v small" id="simPeak">—</span></div>
+        <div class="stat"><span class="k">当前负载</span><span class="v small" id="simLoad">—</span></div>
+        <div class="stat"><span class="k">拒绝合闸</span><span class="v small" id="simRefused">—</span></div>
+      </div>
+      <div class="log" id="simLog" style="margin-top:10px"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const simUrlEl = $("simUrl");
+simUrlEl.textContent = "{{ sim_url }}";
+
+const PHASE = {
+  pending: "待上电", starting: "启动中", probing: "探活中",
+  ready: "已就绪", serving: "接单中", failed: "不可用",
+};
+const KIND_CLASS = {
+  "拒绝": "bad", "重排失败": "bad", "错误": "bad",
+  "就绪": "ok", "合闸": "ok", "重排": "ok",
+};
+
+let state = null;
+let busy = false;
+let runTimer = null;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+async function api(path, body) {
+  const opt = { method: "POST", headers: { "Content-Type": "application/json" } };
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const res = await fetch(path, opt);
+  let data;
+  try { data = await res.json(); } catch { data = { ok: false, error: "响应不是 JSON" }; }
+  if (!res.ok && !data.error) data.error = `HTTP ${res.status}`;
+  return data;
+}
+
+let actionBanner = null;
+function banner(text, kind, sticky) {
+  const b = $("banner");
+  if (sticky) actionBanner = text ? { text, kind } : null;
+  if (!text) { b.style.display = "none"; return; }
+  b.className = "banner " + (kind || "warn");
+  b.textContent = text;
+  b.style.display = "block";
+}
+
+/* ---------------- configuration editor ---------------- */
+function addHostRow(h) {
+  const tbody = $("hostRows");
+  if (tbody.children.length >= 6) return;
+  const tr = document.createElement("tr");
+  tr.innerHTML = `
+    <td style="display:flex;gap:5px;align-items:center">
+      <input type="text" class="h-name" value="${h ? h.name : "host-" + (tbody.children.length + 1)}">
+      <button class="rm" title="删除该主机" style="padding:3px 8px">−</button>
+    </td>
+    <td><input type="number" class="h-start" min="1" step="10" value="${h ? h.start_w : 600}"></td>
+    <td><input type="number" class="h-secs" min="1" step="1" value="${h ? h.start_s : 8}"></td>
+    <td><input type="number" class="h-steady" min="1" step="10" value="${h ? h.steady_w : 250}"></td>`;
+  tr.querySelector(".rm").onclick = () => {
+    if ($("hostRows").children.length <= 2) {
+      banner("至少需要 2 台主机。", "warn", true);
+      return;
+    }
+    tr.remove(); refreshCount();
+  };
+  tbody.appendChild(tr);
+  refreshCount();
+}
+
+function refreshCount() {
+  const n = $("hostRows").children.length;
+  $("hostCount").textContent = n + " 台";
+  $("addHost").disabled = n >= 6;
+}
+
+function readConfig() {
+  const hosts = [];
+  for (const tr of $("hostRows").children) {
+    hosts.push({
+      name: tr.querySelector(".h-name").value.trim(),
+      start_w: Number(tr.querySelector(".h-start").value),
+      start_s: Number(tr.querySelector(".h-secs").value),
+      steady_w: Number(tr.querySelector(".h-steady").value),
+    });
+  }
+  return { hosts, cap_w: Number($("capW").value), deadline: Number($("deadline").value) };
+}
+
+function fillConfigForm(cfg) {
+  const tbody = $("hostRows");
+  tbody.innerHTML = "";
+  for (const h of cfg.hosts) addHostRow(h);
+  $("capW").value = cfg.cap_w;
+  $("deadline").value = cfg.deadline;
+}
+
+/* ---------------- rendering ---------------- */
+function fmt(v) { return (v === null || v === undefined) ? "—" : Number(v).toFixed(0); }
+
+function render(s) {
+  state = s;
+  const pill = $("statusPill");
+  if (!s.configured) {
+    pill.textContent = "未配置"; pill.className = "pill";
+  } else if (s.stopped) {
+    pill.textContent = s.closed ? "运行中 · 已停止新合闸" : "排程无解";
+    pill.className = "pill warn";
+  } else if (s.closed) {
+    pill.textContent = "运行中";
+    pill.className = "pill ok";
+  } else {
+    pill.textContent = "已配置 · 未合闸";
+    pill.className = "pill";
+  }
+  $("clockPill").textContent = "t = " + s.now + "s";
+
+  $("loadTxt").textContent = s.configured ? `${fmt(s.load_w)} / ${fmt(s.cap_w)} W` : "—";
+  $("peakTxt").textContent = s.configured ? `${fmt(s.peak_w)} W @${s.peak_at}s` : "—";
+  $("remainTxt").textContent = s.configured ? `${s.remaining} s` : "—";
+  const pct = s.configured && s.cap_w ? Math.min(100, s.load_w / s.cap_w * 100) : 0;
+  $("gauge").querySelector("i").style.width = pct + "%";
+  $("gauge").classList.toggle("over", s.configured && s.load_w > s.cap_w);
+  $("loadHint").textContent = s.configured
+    ? `负载 ${pct.toFixed(0)}% 上限` : "等待配置";
+  $("peakHint").textContent = s.configured ? `峰值出现在 ${s.peak_at}s` : "";
+
+  $("startBtn").disabled = !s.configured || s.closed || busy;
+  const canStep = s.configured && s.closed;
+  $("stepBtn").disabled = !canStep || busy;
+  $("step5Btn").disabled = !canStep || busy;
+  $("runBtn").disabled = !canStep || busy;
+  $("runBtn").textContent = runTimer ? "暂停" : "自动播放";
+  $("reqAllBtn").disabled = !s.configured || busy;
+
+  // hosts table (runtime)
+  const tb = $("hostState");
+  tb.innerHTML = "";
+  if (!s.hosts.length) {
+    tb.appendChild(el("tr")).appendChild(el("td", "muted", "尚未配置主机")).colSpan = 6;
+  }
+  for (const h of s.hosts) {
+    const tr = document.createElement("tr");
+    const name = el("td"); name.appendChild(el("span", "hostname", h.name));
+    if (h.serving) name.appendChild(el("span", "phase ready", " 接单×" + h.accepted));
+    const phase = el("td");
+    phase.appendChild(el("span", "phase " + h.phase, PHASE[h.phase] || h.phase));
+    const dur = el("td", "num", h.effective_start_s + "s");
+    const on = el("td", "num", h.on_at === null ? "—" : h.on_at + "s");
+    const ready = el("td", "num", h.ready_actual !== null ? h.ready_actual + "s"
+                    : (h.ready_at !== null ? "~" + h.ready_at + "s" : "—"));
+    const ops = el("td");
+    const dBtn = document.createElement("button");
+    dBtn.textContent = "+3s";
+    dBtn.title = "让该主机晚 3 秒就绪";
+    dBtn.disabled = !["pending", "starting"].includes(h.phase) || !s.closed || busy;
+    dBtn.onclick = () => delayHost(h.name, 3);
+    const rBtn = document.createElement("button");
+    rBtn.textContent = "试请求";
+    rBtn.style.marginLeft = "6px";
+    rBtn.disabled = h.ready_actual === null || busy;
+    rBtn.onclick = () => requestHost(h.name);
+    ops.append(dBtn, rBtn);
+    tr.append(name, phase, dur, on, ready, ops);
+    if (h.note) {
+      const n = el("tr");
+      const td = el("td", "muted"); td.colSpan = 6;
+      td.style.fontSize = "11px"; td.style.paddingTop = "0";
+      td.textContent = h.note;
+      n.appendChild(td); tb.append(tr, n);
+    } else {
+      tb.appendChild(tr);
+    }
+  }
+
+  // plan hint
+  if (s.plan) {
+    const p = s.plan;
+    const ok = p.ok;
+    const lines = p.placements
+      .filter(x => x.on_at >= 0)
+      .map(x => `${x.name} @${x.on_at}s→${x.ready_at}s`)
+      .join("，");
+    $("planHint").textContent = ok
+      ? `排程可行：峰值 ${fmt(p.peak_w)}W（${p.peak_at}s）。${lines}`
+      : `排程无解：${p.reason}`;
+    $("planHint").className = ok ? "muted" : "reqbad";
+    $("planHint").style.fontSize = "12px";
+  } else {
+    $("planHint").textContent = "尚未生成排程。";
+    $("planHint").className = "muted";
+  }
+
+  renderTimeline(s);
+  renderEvents(s);
+  renderRequests(s);
+  renderSim(s);
+
+  // persistent state banner; a one-off action banner wins for this render
+  if (!s.configured) {
+    banner("尚未配置：填写 2～6 台主机、机柜上限与复电时限后点「应用配置」。", "warn");
+  } else if (s.stopped) {
+    banner(`重排无解：已停止新合闸。已就绪主机继续接单；剩余 ${s.remaining}s。`, "bad");
+  }
+  if (actionBanner) banner(actionBanner.text, actionBanner.kind);
+}
+
+function renderTimeline(s) {
+  const tl = $("timeline");
+  tl.innerHTML = "";
+  if (!s.configured) return;
+  const total = Math.max(s.deadline, s.now) + 1;
+  const cursorPct = Math.min(100, s.now / total * 100);
+  const colors = { starting: "var(--start)", ready: "var(--ok)", serving: "var(--ok)",
+                   probing: "var(--accent)", failed: "var(--bad)" };
+  // draw stacked thin bars inside the 22px box
+  const n = s.hosts.length || 1;
+  const barH = Math.max(2, Math.floor(22 / n) - 1);
+  s.hosts.forEach((h, idx) => {
+    const top = idx * (22 / n);
+    const seg = document.createElement("div");
+    seg.className = "seg";
+    seg.style.top = top + "px";
+    seg.style.height = barH + "px";
+    const startT = h.on_at !== null ? h.on_at : (h.planned_on_at ?? null);
+    let widthPct;
+    let color = "var(--idle)";
+    if (startT === null) {
+      seg.style.display = "none";
+      tl.appendChild(seg);
+      return;
+    }
+    if (h.on_at !== null) {
+      // startup phase (start_w) up to ready, steady (steady_w) afterwards
+      const readyT = h.ready_actual ?? h.ready_at ?? (h.on_at + h.effective_start_s);
+      const barEnd = Math.max(s.now, readyT);
+      widthPct = (barEnd - h.on_at) / total * 100;
+      const startupEnd = Math.min(readyT, barEnd);
+      seg.style.background = colors[h.phase] || "var(--ok)";
+      seg.style.left = (h.on_at / total * 100) + "%";
+      seg.style.width = Math.max(0.5, (startupEnd - h.on_at) / total * 100) + "%";
+      // second bar for the steady/serving tail, stacked below in the same row
+      if (barEnd > readyT) {
+        const tail = document.createElement("div");
+        tail.className = "seg";
+        tail.style.top = top + "px";
+        tail.style.height = barH + "px";
+        tail.style.background = "var(--ok)";
+        tail.style.left = (readyT / total * 100) + "%";
+        tail.style.width = Math.max(0.5, (barEnd - readyT) / total * 100) + "%";
+        tl.appendChild(tail);
+      }
+    } else {
+      // planned but not yet switched on: dashed idle block at its planned second
+      widthPct = (h.effective_start_s / total) * 100;
+      color = "var(--idle)";
+      seg.style.background = color;
+      seg.style.left = (startT / total * 100) + "%";
+    }
+    seg.style.width = Math.max(0.5, widthPct) + "%";
+    seg.title = `${h.name}: ${h.on_at !== null ? "合闸 " + h.on_at + "s" : "计划 " + startT + "s"}` +
+                ` · 启动 ${h.effective_start_s}s · ${h.phase}`;
+    tl.appendChild(seg);
+  });
+  const c = document.createElement("div");
+  c.className = "cursor";
+  c.style.left = cursorPct + "%";
+  tl.appendChild(c);
+  $("tlHint").textContent = `0 — ${total}s（白色为演练时钟）`;
+}
+
+function renderEvents(s) {
+  const box = $("events");
+  box.innerHTML = "";
+  for (const e of [...s.events].reverse()) {
+    const d = el("div");
+    d.appendChild(el("span", "t", e.t + "s"));
+    d.appendChild(el("span", "k " + (KIND_CLASS[e.kind] || ""), e.kind));
+    d.appendChild(el("span", "", e.text));
+    box.appendChild(d);
+  }
+}
+
+function renderRequests(s) {
+  const tb = $("reqLog");
+  tb.innerHTML = "";
+  if (!s.requests.length) {
+    const tr = el("tr"); const td = el("td", "muted", "暂无请求"); td.colSpan = 4;
+    tr.appendChild(td); tb.appendChild(tr); return;
+  }
+  for (const r of [...s.requests].reverse()) {
+    const tr = document.createElement("tr");
+    tr.append(
+      el("td", "num", r.t + "s"),
+      el("td", "", r.host),
+      el("td", r.sent ? "reqok" : "muted", r.sent ? "是" : "否"),
+      el("td", r.ok ? "reqok" : "reqbad", (r.ok ? "成功 · " : "失败 · ") + r.detail),
+    );
+    tb.appendChild(tr);
+  }
+}
+
+function renderSim(s) {
+  const sim = s.sim;
+  if (!sim) {
+    $("simPeak").textContent = s.sim_error ? "不可用" : "—";
+    $("simLoad").textContent = "—";
+    $("simRefused").textContent = "—";
+    $("simLog").innerHTML = "";
+    return;
+  }
+  $("simPeak").textContent = `${fmt(sim.peak_w)} W @${sim.peak_at}s`;
+  $("simLoad").textContent = `${fmt(sim.load_w)} W`;
+  $("simRefused").textContent = String(sim.refused ?? 0);
+  const box = $("simLog");
+  box.innerHTML = "";
+  for (const e of [...(sim.log || [])].reverse()) {
+    const d = el("div");
+    d.appendChild(el("span", "t", e.t + "s"));
+    d.appendChild(el("span", "k " + (KIND_CLASS[e.kind] || ""), e.kind));
+    d.appendChild(el("span", "", e.text));
+    box.appendChild(d);
+  }
+}
+
+/* ---------------- actions ---------------- */
+async function act(fn) {
+  if (busy) return;
+  busy = true;
+  if (state) render(state);          // disable controls immediately
+  try { await fn(); }
+  finally {
+    busy = false;
+    if (state) render(state);        // re-enable without waiting for the poll
+  }
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/state");
+    if (res.ok) render(await res.json());
+  } catch (e) {
+    // transient network blip: keep the last good state, try again on next poll
+  }
+}
+
+async function configure() {
+  await act(async () => {
+    const data = await api("/api/config", readConfig());
+    if (!data.ok) { banner(data.error || "配置失败", "bad", true); return; }
+    banner("", null, true);
+    render(data);
+  });
+}
+
+async function start() {
+  await act(async () => {
+    const data = await api("/api/start", {});
+    if (!data.ok && data.error) { banner(data.error, "bad", true); return; }
+    if (data.ok === false && data.message) {
+      banner("排程无解，未合闸：" + data.message, "bad", true);
+      render(data); return;
+    }
+    banner("已合闸：全部主机预计在时限内就绪。", "ok", true);
+    render(data);
+  });
+}
+
+async function tick(n) {
+  await act(async () => {
+    const data = await api("/api/tick", { seconds: n });
+    if (data.error) { banner(data.error, "bad", true); return; }
+    render(data);
+  });
+}
+
+async function delayHost(name, seconds) {
+  await act(async () => {
+    const data = await api("/api/delay", { host: name, seconds });
+    if (data.error) { banner("延迟失败：" + data.error, "bad", true); return; }
+    const stopped = data.stopped;
+    banner(stopped
+      ? `延迟后重排无解：已停止新合闸，已就绪主机继续接单。`
+      : `${name} 延迟 ${seconds}s；待上电主机已按新时长重排。`,
+      stopped ? "bad" : "warn", true);
+    render(data);
+  });
+}
+
+async function requestHost(name) {
+  await act(async () => {
+    const data = await api("/api/request", { host: name });
+    if (data.error) { banner("试请求失败：" + data.error, "bad", true); return; }
+    const r = (data.results || [])[0];
+    banner(r ? `${name} HTTP ${r.ok ? "成功" : "失败"}：${r.detail}` : "无结果",
+           r && r.ok ? "ok" : "bad", true);
+    render(data);
+  });
+}
+
+async function requestAll() {
+  await act(async () => {
+    const data = await api("/api/request", {});
+    if (data.error) { banner("试请求失败：" + data.error, "bad", true); return; }
+    const okN = (data.results || []).filter(r => r.ok).length;
+    banner(`向 ${data.results.length} 台已就绪主机发送请求，成功 ${okN} 台。`, okN ? "ok" : "warn", true);
+    render(data);
+  });
+}
+
+function toggleRun() {
+  if (runTimer) {
+    clearInterval(runTimer); runTimer = null;
+    $("runBtn").textContent = "自动播放";
+    return;
+  }
+  runTimer = setInterval(async () => {
+    if (busy) return;
+    const stop = () => { clearInterval(runTimer); runTimer = null; $("runBtn").textContent = "自动播放"; };
+    if (!state || !state.closed) return stop();
+    if (state.remaining !== null && state.remaining <= 0) return stop();
+    if (state.hosts.every(h => h.ready_actual !== null)) return stop();
+    await tick(1);
+    if (!state || !state.closed) stop();
+  }, 700);
+  $("runBtn").textContent = "暂停";
+}
+
+/* ---------------- wiring ---------------- */
+$("addHost").onclick = () => addHostRow(null);
+$("configureBtn").onclick = configure;
+$("startBtn").onclick = start;
+$("stepBtn").onclick = () => tick(1);
+$("step5Btn").onclick = () => tick(5);
+$("runBtn").onclick = toggleRun;
+$("reqAllBtn").onclick = requestAll;
+$("resetBtn").onclick = () => act(async () => {
+  const data = await api("/api/reset", {});
+  banner("演练已重置，可修改参数后重新应用。", "warn", true);
+  $("hostRows").innerHTML = "";
+  addHostRow(); addHostRow();
+  render(data);
+});
+
+// bootstrap: two default hosts, then pull current state
+addHostRow(); addHostRow();
+(async () => {
+  const res = await fetch("/api/state");
+  if (!res.ok) return;
+  const s = await res.json();
+  if (s.configured) {
+    fillConfigForm({
+      hosts: s.hosts.map(h => ({
+        name: h.name, start_w: h.start_w, start_s: h.start_s, steady_w: h.steady_w,
+      })),
+      cap_w: s.cap_w, deadline: s.deadline,
+    });
+  }
+  render(s);
+})();
+setInterval(() => { if (!busy && !runTimer) refresh(); }, 2000);
+</script>
+</body>
+</html>
