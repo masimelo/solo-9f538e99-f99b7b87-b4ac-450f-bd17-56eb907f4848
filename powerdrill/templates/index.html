@@ -153,7 +153,7 @@
       <h2>2. 演练状态</h2>
       <div class="row cols-3" style="gap:12px">
         <div class="stat"><span class="k">当前负载 / 上限</span><span class="v small" id="loadTxt">—</span></div>
-        <div class="stat"><span class="k">实际峰值</span><span class="v small" id="peakTxt">—</span></div>
+        <div class="stat"><span class="k">控制器实测峰值</span><span class="v small" id="peakTxt">—</span></div>
         <div class="stat"><span class="k">剩余时限</span><span class="v small" id="remainTxt">—</span></div>
       </div>
       <div class="gauge" id="gauge" style="margin:10px 0 4px"><i></i></div>
@@ -188,8 +188,8 @@
             <th>主机</th>
             <th>状态</th>
             <th class="num">实际启动</th>
-            <th class="num">合闸</th>
-            <th class="num">就绪</th>
+            <th class="num">合闸秒</th>
+            <th class="num">实际就绪秒</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -202,7 +202,8 @@
     <div class="card">
       <h2>4. HTTP 试请求与接单</h2>
       <p class="muted" style="font-size:12px;margin-top:0">
-        请求由本页实际发出，只转发给已探活通过的主机；其余主机在控制器侧直接拒绝，不会触达配电端。
+        请求由本页实际发出，只转发给已探活通过、且经配电端确认转入稳态的主机；
+        其余主机（含探活已过但转稳态被拒、仍按启动瓦数计的）在控制器侧直接记「未转发」，不会触达配电端。
       </p>
       <div class="btnrow" style="margin-top:0">
         <button class="primary" id="reqAllBtn" disabled>向全部就绪主机发请求</button>
@@ -222,11 +223,11 @@
       <div class="log" id="events"></div>
     </div>
     <div class="card">
-      <h2>6. 配电端（独立服务）</h2>
+      <h2>6. 配电端（独立服务，权威守上限）</h2>
       <div class="row cols-3" style="gap:10px">
         <div class="stat"><span class="k">配电实测峰值</span><span class="v small" id="simPeak">—</span></div>
         <div class="stat"><span class="k">当前负载</span><span class="v small" id="simLoad">—</span></div>
-        <div class="stat"><span class="k">拒绝合闸</span><span class="v small" id="simRefused">—</span></div>
+        <div class="stat"><span class="k">拒绝合闸 / 拒绝转稳态</span><span class="v small" id="simRefused">—</span></div>
       </div>
       <div class="log" id="simLog" style="margin-top:10px"></div>
     </div>
@@ -245,6 +246,7 @@ const PHASE = {
 const KIND_CLASS = {
   "拒绝": "bad", "重排失败": "bad", "错误": "bad",
   "就绪": "ok", "合闸": "ok", "重排": "ok",
+  "等待": "warn", "延迟": "warn",
 };
 
 let state = null;
@@ -381,8 +383,9 @@ function render(s) {
     phase.appendChild(el("span", "phase " + h.phase, PHASE[h.phase] || h.phase));
     const dur = el("td", "num", h.effective_start_s + "s");
     const on = el("td", "num", h.on_at === null ? "—" : h.on_at + "s");
-    const ready = el("td", "num", h.ready_actual !== null ? h.ready_actual + "s"
-                    : (h.ready_at !== null ? "~" + h.ready_at + "s" : "—"));
+    const ready = el("td", "num", h.ready_actual !== null
+      ? h.ready_actual + "s（实测）"
+      : (h.ready_at !== null ? "预计 ~" + h.ready_at + "s" : "—"));
     const ops = el("td");
     const dBtn = document.createElement("button");
     dBtn.textContent = "+3s";
@@ -545,7 +548,8 @@ function renderSim(s) {
   }
   $("simPeak").textContent = `${fmt(sim.peak_w)} W @${sim.peak_at}s`;
   $("simLoad").textContent = `${fmt(sim.load_w)} W`;
-  $("simRefused").textContent = String(sim.refused ?? 0);
+  $("simRefused").textContent =
+    `${sim.refused ?? 0} / ${sim.settle_refused ?? 0}`;
   const box = $("simLog");
   box.innerHTML = "";
   for (const e of [...(sim.log || [])].reverse()) {

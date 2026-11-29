@@ -291,3 +291,169 @@ def test_starting_host_with_remaining_time_still_respects_cap(drill):
     b = next(p for p in res.placements if p.name == "b")
     # a is surging until +7s; 1000 + 300 > 1150, so b must wait for a's tail.
     assert b.on_at >= 7
+
+
+def _configure_ab(d, cap=100, deadline=10):
+    from powerdrill.engine import HostSpec
+
+    return d.configure(
+        [HostSpec("A", 30, 2, 70), HostSpec("B", 70, 2, 30)],
+        cap, deadline,
+    )
+
+
+def test_same_second_settle_is_atomic_and_measured_peak_holds(drill):
+    """Reproduction of the reported 140W bug.
+
+    A 30->70 and B 70->30 both finish their 2s startup at t=2.  Their switch
+    to steady must be one atomic PDU transition: the rack never runs the mixed
+    70+70=140W state, the PDU's own samples never cross the 100W cap, and the
+    measured peak matches the controller peak at 100W.
+    """
+    _configure_ab(drill)
+    res = drill.start()
+    assert res["ok"]
+    snap = drill.tick(2)
+    assert snap["now"] == 2
+    # both hosts ready in the same second, confirmed by the PDU
+    assert {h["name"]: h["ready_actual"] for h in snap["hosts"]} == {"A": 2, "B": 2}
+    assert all(h["phase"] == READY for h in snap["hosts"])
+    assert snap["load_w"] == 100
+    # controller peak and the PDU's *measured* peak agree and respect the cap
+    assert snap["peak_w"] == 100
+    sim = drill.sim.state()
+    assert sim["peak_w"] == 100
+    assert sim["refused"] == 0
+    assert sim["settle_refused"] == 0
+    over = [s for s in sim["samples"] if s["w"] > 100 + 1e-9]
+    assert not over, over
+    # every t=2 sample the PDU took is the settled 100W, never 140W
+    t2 = [s["w"] for s in sim["samples"] if s["t"] == 2]
+    assert t2 and all(abs(w - 100) < 1e-9 for w in t2), t2
+
+
+def test_settle_refused_keeps_startup_wattage_and_retries_next_second(drill):
+    """If B is late, A may only use margin the PDU actually confirms."""
+    _configure_ab(drill)
+    drill.start()
+    drill.tick(1)
+    # B needs two extra startup seconds: its window now ends at t=4.
+    out = drill.delay("B", 2)
+    assert out["stopped"] is True  # no feasible close for anything pending
+
+    t2 = drill.tick(1)
+    a = next(h for h in t2["hosts"] if h["name"] == "A")
+    b = next(h for h in t2["hosts"] if h["name"] == "B")
+    # A passed its probe but the PDU refuses its settle: A steady 70 + B still
+    # surging 70 = 140W > 100W.  A stays PROBING and keeps drawing start_w.
+    assert a["probe_passed"] is True and a["ready_actual"] is None
+    assert a["phase"] == PROBING
+    assert b["phase"] == STARTING
+    assert t2["load_w"] == 100
+    sim = t2["sim"]
+    assert sim["settle_refused"] >= 1
+    assert all(s["w"] <= 100 + 1e-9 for s in sim["samples"])
+    # a test request must not reach A: no confirmed steady host exists yet
+    req = drill.test_request("A")["results"][0]
+    assert req["sent"] is False and req["ok"] is False
+    assert drill.sim.state()["hosts"][0]["accepted"] == 0
+
+    # t=3: still no margin, the retry is refused again
+    t3 = drill.tick(1)
+    a = next(h for h in t3["hosts"] if h["name"] == "A")
+    assert a["phase"] == PROBING and a["settle_tries"] >= 1
+
+    # t=4: B's window ends; both settle atomically this second
+    t4 = drill.tick(1)
+    assert {h["name"]: h["ready_actual"] for h in t4["hosts"]} == {"A": 4, "B": 4}
+    assert t4["load_w"] == 100
+    sim = drill.sim.state()
+    assert all(s["w"] <= 100 + 1e-9 for s in sim["samples"])
+    assert sim["peak_w"] <= 100
+    # now requests really go out and are accepted
+    out = drill.test_request()
+    assert all(r["sent"] and r["ok"] for r in out["results"])
+
+
+def test_stopped_drill_resumes_closing_when_margin_recovers(drill):
+    """A pending host is re-planned the same second margin comes back.
+
+    A 80->20 (2s) and B 80->20 (2s) must surge in series under a 100W cap;
+    C 60->10 (2s) is scheduled behind them.  Halting new closes while B is
+    still surging leaves C pending.  When B settles the margin recovers and the
+    very next tick re-plans against the real load + remaining deadline, finds
+    C's slot, and resumes closing automatically -- with every PDU sample inside
+    the cap.
+    """
+    from powerdrill.engine import HostSpec
+
+    drill.configure(
+        [HostSpec("A", 80, 2, 20), HostSpec("B", 80, 2, 20),
+         HostSpec("C", 60, 2, 10)],
+        cap_w=100, deadline=12,
+    )
+    drill.start()
+    drill.tick(3)  # A settled at t=2; B surging 2..4; C still pending
+    c = drill.hosts["C"]
+    assert c.on_at is None
+    # Force the halted state deterministically (a settle/close refusal would do
+    # the same in production): no new closes while it stays set.
+    drill.stopped = True
+    c.planned_on_at = None
+    c.ready_at = None
+
+    snap = drill.tick(1)  # t=4: B settles (20W); margin recovers this second
+    assert not snap["stopped"], "re-plan should find a feasible slot for C"
+    sim = drill.sim.state()
+    assert all(s["w"] <= 100 + 1e-9 for s in sim["samples"])
+    # C gets a concrete plan again and closes on a feasible later second
+    assert c.planned_on_at is not None and c.planned_on_at >= 4
+    for _ in range(12):
+        snap = drill.tick(1)
+        if all(h["ready_actual"] is not None for h in snap["hosts"]):
+            break
+    assert all(h["ready_actual"] is not None for h in snap["hosts"])
+    assert snap["now"] <= 12
+    sim = drill.sim.state()
+    assert sim["refused"] == 0 and sim["settle_refused"] == 0
+    assert all(s["w"] <= 100 + 1e-9 for s in sim["samples"])
+    assert sim["peak_w"] <= 100
+
+
+def test_settle_refusal_without_pending_host_does_not_leave_drill_stopped(drill):
+    """A settle refusal only halts *new closes*; with nothing pending there is
+    nothing to halt, so ``stopped`` must not stick for the rest of the drill.
+    """
+    _configure_ab(drill)
+    drill.start()
+    drill.tick(1)
+    drill.delay("B", 2)  # both hosts already on the wire, none pending
+    t2 = drill.tick(1)
+    assert t2["sim"]["settle_refused"] >= 1   # A's settle really was refused
+    assert not [h for h in t2["hosts"] if h["on_at"] is None]
+    assert t2["stopped"] is False            # no pending host -> not halted
+    t3 = drill.tick(1)
+    assert t3["stopped"] is False
+    t4 = drill.tick(1)                        # both settle this second
+    assert all(h["ready_actual"] == 4 for h in t4["hosts"])
+    assert t4["stopped"] is False
+
+
+def test_probing_host_planner_envelope_uses_max_wattage(drill):
+    """An unconfirmed settle is planned with the safe max(start, steady)."""
+    from powerdrill.engine import HostSpec
+
+    drill.configure(
+        [HostSpec("A", 30, 2, 70), HostSpec("B", 70, 2, 30)],
+        cap_w=100, deadline=10,
+    )
+    drill.start()
+    drill.tick(2)
+    a = drill.hosts["A"]
+    assert a.phase == READY  # normal path: PDU confirmed the steady switch
+    # white-box: force A back to PROBING-unconfirmed and check the envelope
+    a.phase = PROBING
+    a.probe_passed = True
+    plan = drill._build_plan()
+    placed = next(p for p in plan.placements if p.name == "A")
+    assert placed.start_w == 70 and placed.steady_w == 70

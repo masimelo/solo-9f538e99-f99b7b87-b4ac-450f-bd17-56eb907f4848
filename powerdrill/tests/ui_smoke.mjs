@@ -107,7 +107,7 @@ click($("reqAllBtn"));
 await sleep(700);
 assert($("banner").textContent.includes("成功"), "试请求成功横幅", $("banner").textContent);
 assert($("reqLog").textContent.includes("成功"), "请求日志含成功");
-assert($("simRefused").textContent === "0", "配电端无拒绝", $("simRefused").textContent);
+assert($("simRefused").textContent === "0 / 0", "配电端无拒绝（合闸/转稳态）", $("simRefused").textContent);
 assert($("simPeak").textContent.includes("W @"), "配电实测峰值显示", $("simPeak").textContent);
 
 // --- scenario 2: make a host late through the UI, verify ready time moves ---

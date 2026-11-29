@@ -10,8 +10,15 @@ controller's plan.  Its only jobs:
   window has actually elapsed at the caller-reported drill second;
 * keep counting a switched-on, not-yet-settled host at its startup wattage
   (探活通过前仍按启动瓦数计);
-* accept real HTTP test requests only from probe-passed hosts;
-* report its own observed power timeline / peak, independent of the controller.
+* gate the switch-to-steady (settle) behind the same cap: passing the probe
+  only marks the host *eligible*; settling is an actual load change, so a batch
+  settle is applied atomically and refused (409) whenever the resulting draw,
+  now or in the projected future, would exceed the cap;
+* accept real HTTP test requests only from probe-passed, settled hosts;
+* report its own observed power timeline / peak, independent of the
+  controller.  The peak is taken from the samples this service really measured
+  (including every settle/close transition), never recomputed analytically, so
+  a momentary over-cap draw can never be hidden by endpoint arithmetic.
 
 The service takes the drill second ``t`` as an explicit parameter, because the
 drill clock is advanced by the operator, not by wall time.  Passing ``t`` also
@@ -82,6 +89,7 @@ class State:
     samples: List[dict] = field(default_factory=list)
     log: List[dict] = field(default_factory=list)
     refused: int = 0
+    settle_refused: int = 0
 
     def log_event(self, kind: str, text: str) -> None:
         self.log.append({"t": self.now, "kind": kind, "text": text})
@@ -96,17 +104,17 @@ def _load_at(st: State, t: float) -> float:
 
 
 def _peak(st: State, upto: int) -> tuple:
-    """Exact peak of the simulator's own load timeline in [0, upto]."""
-    points = {0, upto}
-    for h in st.hosts.values():
-        if h.on and h.on_at is not None:
-            points.add(h.on_at)
-            points.add(h.on_at + h.start_s)
+    """Peak the PDU actually measured on [0, upto].
+
+    Only real samples count: every breaker close / settle / delay leaves one,
+    including intermediate states inside a multi-host transition.  The value
+    therefore reflects what the rack truly drew rather than an analytical
+    reconstruction that might miss a momentary breach.
+    """
     peak, at = 0.0, 0
-    for p in sorted(x for x in points if 0 <= x <= upto):
-        v = _load_at(st, p)
-        if v > peak:
-            peak, at = v, p
+    for s in st.samples:
+        if s["t"] <= upto and s["w"] > peak:
+            peak, at = s["w"], s["t"]
     return peak, at
 
 
@@ -195,6 +203,7 @@ def reset():
         STATE.samples = [{"t": 0, "w": 0.0}]
         STATE.log = []
         STATE.refused = 0
+        STATE.settle_refused = 0
         STATE.log_event("复位", f"上限 {STATE.cap_w}，主机 {len(STATE.hosts)} 台")
         return jsonify({"ok": True, "state": _state()})
 
@@ -319,22 +328,142 @@ def delay(name):
         })
 
 
+def _settle_draw(h: Host, settling: set, p: int) -> float:
+    """Draw of ``h`` at projection second ``p`` if the hosts in ``settling``
+    move to their steady wattage in this operation.
+
+    A host in ``settling`` is known to have reached the end of its startup
+    window at the settle second t, and the projection only covers p >= t, so it
+    draws steady throughout.  Everyone else keeps the conservative projection.
+    """
+    if not h.on:
+        return 0.0
+    if h.settled or h.name in settling:
+        return h.steady_w
+    return _proj_draw(h, p)
+
+
+def _settle_projection(st: State, settling: set, t: int) -> tuple:
+    """Peak from t forward if ``settling`` dropped to steady at t.
+
+    Same pre-flight idea as the breaker projection: the cap must hold not only
+    at t but at every later jump point while the remaining hosts surge.
+    """
+    horizon = t + max([h.start_s for h in st.hosts.values()] + [1]) + 1
+    points = {t, horizon}
+    for h in st.hosts.values():
+        if h.on and h.on_at is not None:
+            points.add(h.on_at)
+            points.add(h.on_at + h.start_s)
+    best, at = 0.0, t
+    for p in sorted(x for x in points if t <= x <= horizon):
+        v = sum(_settle_draw(h, settling, p) for h in st.hosts.values())
+        if v > best:
+            best, at = v, p
+    return best, at
+
+
+def _apply_settle(st: State, names: List[str], t: int) -> dict:
+    """Shared, atomic settle logic used by both single and batch endpoints."""
+    targets: List[Host] = []
+    for name in names:
+        h = st.hosts.get(name)
+        if h is None:
+            return _err(404, f"未知主机 {name!r}")
+        if not h.on or h.on_at is None:
+            return _err(409, f"{name} 未合闸，不能转入稳态")
+        if t < h.on_at + h.start_s:
+            return _err(409, f"{name} 启动窗口未结束，不能转入稳态")
+        targets.append(h)
+
+    _touch(st, t)
+    settling = {h.name for h in targets if not h.settled}
+    # Instant draw uses what the rack really carries at t: hosts outside the
+    # batch keep their actual draw (an unsettled host still surging counts its
+    # startup wattage), only the settling hosts drop to steady right now.
+    instant = sum(
+        (h.steady_w if h.name in settling else h.draw(t))
+        for h in st.hosts.values()
+    )
+    projected, at = _settle_projection(st, settling, t)
+    cap = st.cap_w if st.cap_w is not None else float("inf")
+    if instant > cap + 1e-9 or projected > cap + 1e-9:
+        st.settle_refused += 1
+        which = sorted(settling) or [h.name for h in targets]
+        reason = (
+            f"转稳态会使负载达到 {max(instant, projected):.0f}W，"
+            f"超过机柜上限 {cap:.0f}W（主机 {', '.join(which)} 当秒不转稳态）"
+        )
+        for h in targets:
+            if not h.settled:
+                h.note = f"转稳态被拒：{max(instant, projected):.0f}W > 上限 {cap:.0f}W，仍按启动瓦数计"
+        st.log_event("拒绝", f"转稳态被拒（{', '.join(which)}）：{max(instant, projected):.0f}W 超过上限")
+        _sample(st)
+        return _err(
+            409, reason, instantaneous_w=instant, projected_w=projected,
+            projected_at=at, cap_w=st.cap_w,
+        )
+
+    changed = []
+    for h in targets:
+        if h.settled:
+            continue
+        h.settled = True
+        h.note = f"已转入稳态 {h.steady_w:.0f}W"
+        changed.append(h.name)
+        st.log_event("稳态", f"{h.name} 转入稳态 {h.steady_w:.0f}W（t={t}）")
+    # One sample for the whole atomic transition: no intermediate draw between
+    # two hosts of the same batch is ever recorded (or physically assumed).
+    _sample(st)
+    return {
+        "ok": True, "hosts": [h.name for h in targets], "settled": changed,
+        "instantaneous_w": instant, "projected_w": projected, "cap_w": st.cap_w,
+    }
+
+
 @app.post("/api/hosts/<name>/settle")
 def settle(name):
     with LOCK:
         body = request.get_json(silent=True) or {}
         t = int(body.get("t", STATE.now))
-        h = STATE.hosts.get(name)
-        if h is None:
-            return _err(404, f"未知主机 {name!r}")
-        _touch(STATE, t)
-        if not h.on or h.on_at is None or t < h.on_at + h.start_s:
-            return _err(409, f"{name} 启动窗口未结束，不能转入稳态")
-        h.settled = True
-        h.note = f"已转入稳态 {h.steady_w:.0f}W"
-        STATE.log_event("稳态", f"{name} 转入稳态 {h.steady_w:.0f}W（t={t}）")
-        _sample(STATE)
-        return jsonify({"ok": True, "host": name, "draw_w": h.draw(t)})
+        if STATE.cap_w is None:
+            return _err(409, "配电端尚未设置功率上限，拒绝转稳态")
+        result = _apply_settle(STATE, [name], t)
+        if isinstance(result, tuple):  # error response
+            return result
+        return jsonify({**result, "host": name, "draw_w": STATE.hosts[name].draw(t)})
+
+
+@app.post("/api/settle")
+def settle_batch():
+    """Atomically move every eligible, probe-passed host to steady state.
+
+    All-or-nothing under the cap: either the whole batch settles in one sampled
+    transition (same-second switch) or none of them does and the controller has
+    to keep them on startup wattage and retry next second.
+    """
+    with LOCK:
+        body = request.get_json(silent=True) or {}
+        t = int(body.get("t", STATE.now))
+        names = body.get("hosts")
+        if names is None:
+            names = [h.name for h in STATE.hosts.values()
+                     if h.on and h.probe_ok and not h.settled]
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return _err(400, "hosts 必须是主机名数组")
+        if not names:
+            _touch(STATE, t)
+            _sample(STATE)
+            return jsonify({"ok": True, "hosts": [], "settled": [],
+                            "instantaneous_w": _load_at(STATE, t),
+                            "projected_w": _load_at(STATE, t),
+                            "cap_w": STATE.cap_w})
+        if STATE.cap_w is None:
+            return _err(409, "配电端尚未设置功率上限，拒绝转稳态")
+        result = _apply_settle(STATE, names, t)
+        if isinstance(result, tuple):
+            return result
+        return jsonify(result)
 
 
 @app.post("/api/hosts/<name>/request")
@@ -379,6 +508,7 @@ def _state() -> dict:
         "peak_w": peak,
         "peak_at": at,
         "refused": st.refused,
+        "settle_refused": st.settle_refused,
         "hosts": [h.to_dict(st.now) for h in st.hosts.values()],
         "samples": st.samples[-200:],
         "log": st.log[-60:],

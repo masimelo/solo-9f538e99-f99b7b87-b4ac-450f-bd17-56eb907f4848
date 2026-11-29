@@ -179,3 +179,67 @@ def test_reset_clears_controller_and_simulator(services):
     assert state["configured"] is False
     assert state["hosts"] == []
     assert state["now"] == 0
+
+
+def test_same_second_steady_switch_over_http(services):
+    """The exact reported scenario, driven through the public HTTP API."""
+    base, _ = services
+    requests.post(base + "/api/config", json={
+        "hosts": [
+            {"name": "A", "start_w": 30, "start_s": 2, "steady_w": 70},
+            {"name": "B", "start_w": 70, "start_s": 2, "steady_w": 30},
+        ],
+        "cap_w": 100, "deadline": 10,
+    })
+    started = requests.post(base + "/api/start", json={}).json()
+    assert started["ok"] and started["closed"]
+
+    # PDU really measures 100W during the overlapping surge at t=0/1
+    for _ in range(2):
+        snap = requests.post(base + "/api/tick", json={"seconds": 1}).json()
+    assert snap["now"] == 2
+    # both hosts report their *actual* ready second = 2
+    ready = {h["name"]: h["ready_actual"] for h in snap["hosts"]}
+    assert ready == {"A": 2, "B": 2}
+    assert snap["peak_w"] == 100
+    sim = snap["sim"]
+    # the PDU's measured peak is 100W (never the 140W mixed state)
+    assert sim["peak_w"] == 100
+    assert all(s["w"] <= 100 + 1e-9 for s in sim["samples"])
+    assert sim["settle_refused"] == 0 and sim["refused"] == 0
+
+    out = requests.post(base + "/api/request", json={}).json()
+    assert all(r["ok"] and r["sent"] for r in out["results"])
+
+
+def test_delayed_host_blocks_unsafe_settle_then_recovers(services):
+    base, _ = services
+    requests.post(base + "/api/config", json={
+        "hosts": [
+            {"name": "A", "start_w": 30, "start_s": 2, "steady_w": 70},
+            {"name": "B", "start_w": 70, "start_s": 2, "steady_w": 30},
+        ],
+        "cap_w": 100, "deadline": 10,
+    })
+    requests.post(base + "/api/start", json={})
+    requests.post(base + "/api/tick", json={"seconds": 1})
+    requests.post(base + "/api/delay", json={"host": "B", "seconds": 2})
+
+    t2 = requests.post(base + "/api/tick", json={"seconds": 1}).json()
+    a = next(h for h in t2["hosts"] if h["name"] == "A")
+    assert a["probe_passed"] is True and a["ready_actual"] is None
+    assert a["phase"] == "probing"  # still on startup wattage
+    assert t2["sim"]["settle_refused"] >= 1
+    assert all(s["w"] <= 100 + 1e-9 for s in t2["sim"]["samples"])
+    # requests are not forwarded to an unconfirmed host
+    req = requests.post(base + "/api/request", json={"host": "A"}).json()
+    assert req["results"][0]["sent"] is False
+
+    # t=3 retry refused again, t=4 both settle in one second
+    requests.post(base + "/api/tick", json={"seconds": 1})
+    t4 = requests.post(base + "/api/tick", json={"seconds": 1}).json()
+    assert {h["name"]: h["ready_actual"] for h in t4["hosts"]} == {"A": 4, "B": 4}
+    assert t4["sim"]["peak_w"] <= 100
+    assert all(s["w"] <= 100 + 1e-9 for s in t4["sim"]["samples"])
+    out = requests.post(base + "/api/request", json={}).json()
+    assert all(r["ok"] for r in out["results"])

@@ -76,6 +76,9 @@ class SimulatorClient:
     def settle(self, name: str, t: int) -> dict:
         return self._request("POST", f"/api/hosts/{name}/settle", {"t": t})
 
+    def settle_batch(self, names: List[str], t: int) -> dict:
+        return self._request("POST", "/api/settle", {"hosts": names, "t": t})
+
     def serve(self, name: str, t: int, op: str = "health") -> dict:
         return self._request("POST", f"/api/hosts/{name}/request", {"op": op, "t": t})
 
@@ -97,6 +100,8 @@ class HostRuntime:
     ready_at: Optional[int] = None       # absolute, predicted or actual
     ready_actual: Optional[int] = None   # set when probe passes
     probe_tries: int = 0
+    probe_passed: bool = False           # liveness passed; settle still gated
+    settle_tries: int = 0                # same-second settle attempts refused
     serving: bool = False
     accepted: int = 0
     note: str = ""
@@ -118,7 +123,9 @@ class HostRuntime:
             "on_at": self.on_at,
             "ready_at": self.ready_at,
             "ready_actual": self.ready_actual,
-            "probe_passed": self.ready_actual is not None,
+            "probe_passed": self.probe_passed,
+            "probe_tries": self.probe_tries,
+            "settle_tries": self.settle_tries,
             "serving": self.serving,
             "accepted": self.accepted,
             "note": self.note,
@@ -281,12 +288,25 @@ class Drill:
             # so its tail lands exactly on its remaining time: a host with 3s
             # left still blocks the cap for 3 more seconds.  Once its window
             # is over the surge segment lies entirely in the past and only the
-            # steady tail remains.  A host in PROBING has not passed the probe,
-            # so it keeps charging start_w for the whole planning horizon.
+            # steady tail remains.  A host in PROBING has passed liveness but
+            # its settle is not confirmed by the PDU (it can be refused this
+            # second), so we cover the whole planning horizon with whichever of
+            # its two wattages is larger: an envelope that stays safe whether
+            # the settle lands now, later, or never.
             duration = h.effective_start_s
             if h.phase == PROBING:
                 elapsed = self.now - (h.on_at if h.on_at is not None else self.now)
                 duration = elapsed + self._window() + 1
+                envelope_w = max(h.spec.start_w, h.spec.steady_w)
+                committed[h.spec.name] = Placed(
+                    name=h.spec.name,
+                    on_at=(h.on_at if h.on_at is not None else 0) - self.now,
+                    duration=duration,
+                    start_w=envelope_w,
+                    steady_w=envelope_w,
+                    reason="探活已过，转稳态待配电端确认",
+                )
+                continue
             committed[h.spec.name] = Placed(
                 name=h.spec.name,
                 on_at=(h.on_at if h.on_at is not None else 0) - self.now,
@@ -420,6 +440,19 @@ class Drill:
                 # plan (and the PDU's projection) assumed.
                 self._advance_phases()
                 self._probe_ready_hosts()
+                settle_changed = self._settle_ready_hosts()
+                # A refused settle (or a successful one) changes the real load:
+                # with margin recovered this second, re-plan the hosts still
+                # waiting for power against the actual load and remaining
+                # deadline, and keep closing whenever a solution exists.  When
+                # nothing changed this second the standing plan still holds.
+                if self._pending() and (self.stopped or settle_changed):
+                    self._replan_if_needed()
+                elif not self._pending():
+                    # Nothing is waiting for power anymore, so "halt new
+                    # closes" is meaningless: clear it even if a settle was
+                    # refused earlier (the live hosts simply retry next tick).
+                    self.stopped = False
                 if not self.stopped:
                     self._close_due()
                 self._record_load()
@@ -466,12 +499,18 @@ class Drill:
         for h in self.hosts.values():
             if h.phase == STARTING and h.ready_at is not None and self.now >= h.ready_at:
                 h.phase = PROBING
-                h.note = "启动窗口结束，等待探活"
+                h.note = "启动窗口结束，等待探活（通过前仍按启动瓦数计）"
                 self._log("探活", f"{h.spec.name} 开始探活（通过前仍按启动瓦数计）")
 
     def _probe_ready_hosts(self) -> None:
+        """Liveness only: a passed probe makes the host *eligible* to settle.
+
+        The phase stays PROBING (startup wattage keeps being charged) until the
+        PDU confirms the actual switch to steady state in ``_settle_ready_hosts``.
+        A failed probe is retried next second, again at startup wattage.
+        """
         for h in self.hosts.values():
-            if h.phase != PROBING:
+            if h.phase != PROBING or h.probe_passed:
                 continue
             h.probe_tries += 1
             try:
@@ -482,15 +521,91 @@ class Drill:
             if not res.get("alive"):
                 h.note = f"探活未通过（第 {h.probe_tries} 次），下秒重试"
                 continue
+            h.probe_passed = True
+            h.note = "探活通过，等待配电端确认转稳态"
+            self._log("探活", f"{h.spec.name} 探活通过，申请转稳态（{self.now}s）")
+
+    def _settle_ready_hosts(self) -> bool:
+        """Ask the PDU to move eligible hosts to steady, under the real cap.
+
+        The PDU applies the batch atomically and refuses the whole batch if the
+        resulting draw would breach the cap now or in its projection.  On
+        refusal we fall back host by host (configuration order, A then B):
+        whichever subset is safe settles *this* second; the rest stay on
+        startup wattage and are retried next second.  No settle call is ever
+        made for a host that has not passed its probe.
+
+        Returns True when at least one host actually changed wattage this call.
+        """
+        eligible = [h for h in self.hosts.values()
+                    if h.phase == PROBING and h.probe_passed]
+        if not eligible:
+            return False
+        names = [h.spec.name for h in eligible]
+        for h in eligible:
+            h.settle_tries = 0  # reset each second's attempt counters
+        try:
+            res = self.sim.settle_batch(names, self.now)
+        except Exception as exc:
+            self._sim_fail(exc)
+            return False
+        if res.get("ok"):
+            self._confirm_settled(eligible)
+            return True
+
+        # Whole batch unsafe (or rejected): try the safe subset one by one.
+        self._log(
+            "拒绝",
+            f"同秒转稳态被配电端拒绝：{res.get('reason', '')}；逐台重试安全子集",
+        )
+        any_settled = False
+        for h in eligible:
+            h.settle_tries += 1
+            try:
+                one = self.sim.settle(h.spec.name, self.now)
+            except Exception as exc:
+                self._sim_fail(exc)
+                return any_settled
+            if one.get("ok"):
+                self._confirm_settled([h])
+                any_settled = True
+            else:
+                # The PDU has not confirmed any spare margin for this host:
+                # keep it on startup wattage and retry the settle next second.
+                h.note = (
+                    f"转稳态未获配电端确认（{one.get('reason', '')}），"
+                    f"仍按启动 {h.spec.start_w:.0f}W 计，下秒重试"
+                )
+                self._log(
+                    "等待",
+                    f"{h.spec.name} 暂不转稳态，仍按启动瓦数 "
+                    f"{h.spec.start_w:.0f}W 计，下秒重试",
+                )
+        if not any_settled:
+            self.stopped = True
+        return any_settled
+
+    def _confirm_settled(self, hosts: List[HostRuntime]) -> None:
+        for h in hosts:
             h.phase = READY
             h.ready_actual = self.now
             h.ready_at = self.now
-            h.note = f"探活通过，转入稳态 {h.spec.steady_w:.0f}W"
-            self._log("就绪", f"{h.spec.name} 探活通过，{self.now}s 就绪")
-            try:
-                self.sim.settle(h.spec.name, self.now)
-            except Exception as exc:
-                self._sim_fail(exc)
+            h.note = f"配电端已确认转稳态 {h.spec.steady_w:.0f}W，{self.now}s 就绪"
+            self._log(
+                "就绪",
+                f"{h.spec.name} 经配电端确认转稳态，{self.now}s 就绪",
+            )
+
+    def _replan_if_needed(self) -> None:
+        """Re-plan waiting hosts against the load confirmed by the PDU.
+
+        Triggered after settles while hosts are still pending, including after
+        a prior ``stopped``: when margin recovers this second and a feasible
+        arrangement exists within the remaining deadline, closing resumes;
+        otherwise the drill stays halted.
+        """
+        result = self._replan()
+        self.stopped = not result.ok
 
     def test_request(self, name: Optional[str] = None) -> dict:
         with self.lock:
@@ -501,9 +616,14 @@ class Drill:
             results = []
             for h in targets:
                 if h.ready_actual is None:
+                    reason = (
+                        "探活已过但配电端未确认转稳态，控制器未转发"
+                        if h.probe_passed
+                        else "未探活通过，控制器未转发"
+                    )
                     entry = {
                         "t": self.now, "host": h.spec.name, "sent": False,
-                        "ok": False, "detail": "未探活通过，控制器未转发",
+                        "ok": False, "detail": reason,
                     }
                     self.requests.append(entry)
                     results.append(entry)
